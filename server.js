@@ -1,4 +1,8 @@
 const express = require("express");
+const http = require("http");
+const https = require("https");
+const { lookup } = require("dns/promises");
+const { BlockList } = require("net");
 const path = require("path");
 
 const app = express();
@@ -17,6 +21,105 @@ const saved = [
     snippet: "Thursday screening in the basement theater. Bring a chair."
   }
 ];
+
+const blockedAddresses = new BlockList();
+[
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10],
+  ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12],
+  ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.88.99.0", 24],
+  ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24],
+  ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4]
+].forEach(([address, prefix]) => blockedAddresses.addSubnet(address, prefix, "ipv4"));
+[
+  ["::", 96], ["::1", 128], ["::ffff:0:0", 96], ["64:ff9b::", 96],
+  ["64:ff9b:1::", 48], ["100::", 64], ["2001::", 23], ["2001:db8::", 32],
+  ["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]
+].forEach(([address, prefix]) => blockedAddresses.addSubnet(address, prefix, "ipv6"));
+
+class InvalidPreviewUrlError extends Error {}
+
+async function fetchPublicUrl(value, redirects = 0) {
+  if (redirects > 5) throw new Error("Too many redirects");
+
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new InvalidPreviewUrlError("Invalid URL");
+  }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+    throw new InvalidPreviewUrlError("Only public HTTP(S) URLs are allowed");
+  }
+
+  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  const addresses = await lookup(hostname, { all: true, verbatim: true });
+  if (!addresses.length || addresses.some(({ address, family }) =>
+    blockedAddresses.check(address, family === 4 ? "ipv4" : "ipv6")
+  )) {
+    throw new InvalidPreviewUrlError("Only public HTTP(S) URLs are allowed");
+  }
+
+  const address = addresses[0];
+  const transport = url.protocol === "https:" ? https : http;
+  const agent = new (url.protocol === "https:" ? https.Agent : http.Agent)({
+    lookup: (_hostname, options, callback) => {
+      if (options && options.all) {
+        callback(null, [{ address: address.address, family: address.family }]);
+      } else {
+        callback(null, address.address, address.family);
+      }
+    }
+  });
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true;
+      agent.destroy();
+      if (error) reject(error);
+      else resolve(result);
+    };
+
+    const request = transport.get({
+      hostname,
+      port: url.port || undefined,
+      path: `${url.pathname}${url.search}`,
+      agent,
+      timeout: 8000,
+      headers: { "User-Agent": "Preview/1.0" }
+    }, (response) => {
+      const status = response.statusCode || 0;
+      const location = response.headers.location;
+      if ([301, 302, 303, 307, 308].includes(status) && location) {
+        response.resume();
+        settled = true;
+        agent.destroy();
+        fetchPublicUrl(new URL(location, url).toString(), redirects + 1).then(resolve, reject);
+        return;
+      }
+
+      const chunks = [];
+      let size = 0;
+      response.on("data", (chunk) => {
+        size += chunk.length;
+        if (size > 1024 * 1024) {
+          response.destroy(new Error("Response is too large"));
+        } else {
+          chunks.push(chunk);
+        }
+      });
+      response.on("end", () => finish(null, {
+        status,
+        body: Buffer.concat(chunks).toString()
+      }));
+      response.on("error", (error) => finish(error));
+    });
+
+    request.on("timeout", () => request.destroy(new Error("Request timed out")));
+    request.on("error", (error) => finish(error));
+  });
+}
 
 function extract(html) {
   const title = (html.match(/<title>([^<]*)<\/title>/i) || [, ""])[1].trim();
@@ -47,12 +150,15 @@ app.post("/preview", async (req, res) => {
     return res.status(400).send(page("Paste a URL.", saved, null));
   }
   try {
-    const response = await fetch(url);
-    const body = await response.text();
-    const card = { url, ...extract(body), status: response.status };
+    const response = await fetchPublicUrl(url);
+    const card = { url, ...extract(response.body), status: response.status };
     res.send(page(null, saved, card));
   } catch (err) {
-    res.status(502).send(page("Could not fetch that URL.", saved, null));
+    const status = err instanceof InvalidPreviewUrlError ? 400 : 502;
+    const message = status === 400
+      ? "Only public HTTP(S) URLs are allowed."
+      : "Could not fetch that URL.";
+    res.status(status).send(page(message, saved, null));
   }
 });
 
