@@ -22,6 +22,7 @@ const saved = [
   }
 ];
 
+// REVISION HERE: Prevent previews from reaching local, private, link-local, and reserved networks.
 const blockedAddresses = new BlockList();
 [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10],
@@ -39,6 +40,7 @@ const blockedAddresses = new BlockList();
 class InvalidPreviewUrlError extends Error {}
 
 async function fetchPublicUrl(value, redirects = 0) {
+  // REVISION HERE: Bound redirect chains and validate every destination, not just the submitted URL.
   if (redirects > 5) throw new Error("Too many redirects");
 
   let url;
@@ -53,6 +55,7 @@ async function fetchPublicUrl(value, redirects = 0) {
 
   const hostname = url.hostname.replace(/^\[|\]$/g, "");
   const addresses = await lookup(hostname, { all: true, verbatim: true });
+  // REVISION HERE: Reject mixed DNS answers too, so a hostname cannot include a private destination.
   if (!addresses.length || addresses.some(({ address, family }) =>
     blockedAddresses.check(address, family === 4 ? "ipv4" : "ipv6")
   )) {
@@ -61,6 +64,7 @@ async function fetchPublicUrl(value, redirects = 0) {
 
   const address = addresses[0];
   const transport = url.protocol === "https:" ? https : http;
+  // Pin the connection to the checked address to prevent DNS rebinding between lookup and fetch.
   const agent = new (url.protocol === "https:" ? https.Agent : http.Agent)({
     lookup: (_hostname, options, callback) => {
       if (options && options.all) {
@@ -104,6 +108,7 @@ async function fetchPublicUrl(value, redirects = 0) {
       response.on("data", (chunk) => {
         size += chunk.length;
         if (size > 1024 * 1024) {
+          // REVISION HERE: Keep a remote page from consuming unbounded memory.
           response.destroy(new Error("Response is too large"));
         } else {
           chunks.push(chunk);
@@ -116,6 +121,7 @@ async function fetchPublicUrl(value, redirects = 0) {
       response.on("error", (error) => finish(error));
     });
 
+    // REVISION HERE: Bound how long a remote server can keep a preview request open.
     request.on("timeout", () => request.destroy(new Error("Request timed out")));
     request.on("error", (error) => finish(error));
   });
