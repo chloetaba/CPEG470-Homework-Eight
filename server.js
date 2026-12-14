@@ -3,6 +3,7 @@ const http = require("http");
 const https = require("https");
 const { lookup } = require("dns/promises");
 const { BlockList } = require("net");
+const { timingSafeEqual } = require("crypto");
 const path = require("path");
 
 const app = express();
@@ -140,7 +141,36 @@ app.get("/health", (_req, res) => {
   res.json({ ok: true });
 });
 
-app.get("/internal", (_req, res) => {
+// REVISION HERE: Preventing people to have access to internal by having them need access with user and pw 
+function secureEquals(value, expected) {
+  const valueBuffer = Buffer.from(value);
+  const expectedBuffer = Buffer.from(expected);
+  return valueBuffer.length === expectedBuffer.length &&
+    timingSafeEqual(valueBuffer, expectedBuffer);
+}
+
+app.get("/internal", (req, res) => {
+  const username = process.env.INTERNAL_USERNAME;
+  const password = process.env.INTERNAL_PASSWORD;
+  if (!username || !password) {
+    return res.status(404).type("text/plain").send("Not found");
+  }
+
+  const match = (req.get("authorization") || "").match(/^Basic\s+([A-Za-z0-9+/]+={0,2})$/i);
+  const decoded = match && Buffer.from(match[1], "base64").toString("utf8");
+  const separator = decoded ? decoded.indexOf(":") : -1;
+  const validCredentials = separator >= 0 &&
+    secureEquals(decoded.slice(0, separator), username) &&
+    secureEquals(decoded.slice(separator + 1), password);
+
+  if (!validCredentials) {
+    return res
+      .set("WWW-Authenticate", 'Basic realm="Internal", charset="UTF-8"')
+      .status(401)
+      .type("text/plain")
+      .send("Authentication required");
+  }
+
   res.type("text/plain").send(
     "Desk note. Not for the public preview list. Release code PREVIEW-4418. Rotate after the spring screening."
   );
